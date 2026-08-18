@@ -15,9 +15,9 @@ I tested them in four layers, cheapest first, so that a mistake is caught before
 
 ### a) Static validation of the Jenkinsfiles
 
-Before committing, each Jenkinsfile is validated against the running Jenkins instance
-with the declarative linter — this catches Groovy syntax errors and invalid
-`options`/`post`/`agent` blocks without starting a build:
+Each Jenkinsfile is validated against the running Jenkins instance with the declarative
+linter before it is committed. This catches Groovy syntax errors and invalid
+`options`/`post`/`agent` blocks in seconds, without starting a build:
 
 ```bash
 # via the CLI
@@ -29,15 +29,15 @@ curl -X POST -u user:token -F "jenkinsfile=<PipelineC/Jenkinsfile" \
      http://localhost:8080/pipeline-model-converter/validate
 ```
 
-The shell bodies are checked separately with `shellcheck` and by running them with
-`sh -n` (syntax) and `set -eu` (so an unset variable or a failing command aborts the
-stage instead of silently producing an empty artifact).
+The shell bodies are checked separately with `shellcheck` and `sh -n`. Every `sh` step
+starts with `set -eu`, so an unset variable or a failing command aborts the stage instead
+of letting the build continue and silently archive an empty artifact.
 
 ### b) The shell logic outside Jenkins first
 
-The `set_tag` helper and the Doxygen invocation were developed as a plain shell script
-on the executor node, against a small local checkout, before being pasted into the
-Jenkinsfile. That let me verify the two things most likely to be silently wrong:
+The `set_tag` helper and the Doxygen invocation were developed and run as a plain shell
+script, against a Doxyfile template, before being pasted into the Jenkinsfile — the
+config rewriting is the part most likely to be silently wrong:
 
 ```bash
 doxygen -g Doxyfile
@@ -45,10 +45,12 @@ doxygen -g Doxyfile
 grep -E '^(INPUT|GENERATE_[A-Z_]+|WARN[A-Z_]*) ' Doxyfile
 ```
 
-so I could see that `INPUT` really points at `repoA/src`, that every `GENERATE_*` except
-`GENERATE_HTML` is `NO`, and that `WARN_LOGFILE` is set. `set_tag` appends the tag when
-it is absent, so the pipeline does not break if a future Doxygen version drops a tag
-from its template.
+That shows directly that `INPUT` really points at `repoA/src`, that every `GENERATE_*`
+except `GENERATE_HTML` is `NO`, and that `WARN_LOGFILE` is set. It also confirms the two
+branches of `set_tag`: a tag present in the template is rewritten **in place**, and a tag
+the template does not have (e.g. `WARN_IF_INCOMPLETE_DOC` on older Doxygen) is
+**appended** — so the pipeline keeps working across Doxygen versions instead of silently
+dropping a setting.
 
 ### c) Incremental pipeline runs
 
@@ -80,23 +82,28 @@ head -n 5 doxygen_warnings.csv        # Line,File,Message header + rows
 and the HTML was opened from the Jenkins artifact browser to confirm the generated
 documentation actually renders and contains grpc symbols.
 
-For PipelineC additionally: the number of CSV rows was compared against the number of
-`^.*:[0-9]+: warning:` lines in the log (`grep -cE` vs `wc -l` on the CSV minus the
-header) — they match once multi-line warnings are accounted for, which is what proves
-the continuation-line handling behaves the same on real Doxygen output as in the unit
-tests.
+For PipelineC additionally, the CSV row count is cross-checked against the log:
+
+```bash
+grep -cE '^.+:[0-9]+: (warning|error):' doxygen_warnings.log   # records in the log
+echo $(( $(wc -l < doxygen_warnings.csv) - 1 ))                # rows in the CSV
+```
+
+The two must agree — a mismatch means the continuation-line handling behaves differently
+on real Doxygen output than it does on the unit-test fixtures, which is the one class of
+bug the unit tests cannot rule out on their own.
 
 ### e) Failure paths
 
 Deliberately triggered to confirm the pipeline behaves sensibly:
 
-| Injected failure | Expected behaviour | Result |
-| --- | --- | --- |
-| Wrong `REPOA_URL` | fails in *Clone repoA* | ✔ |
-| `DOXYGEN_INPUT` pointing at a missing folder | fails in *Clone repoA* guard, before Doxygen | ✔ |
-| Doxygen produces warnings | build stays green (`WARN_AS_ERROR = NO`), warnings are the input of TaskC | ✔ |
-| Empty warnings log | parser writes a header-only CSV, build green | ✔ |
-| Wrong `REPOC_URL` | fails in *Clone repoC*, `post { failure }` still archives the log and Doxyfile | ✔ |
+| Injected failure | Expected behaviour |
+| --- | --- |
+| Wrong `REPOA_URL` | fails in *Clone repoA* |
+| `DOXYGEN_INPUT` pointing at a missing folder | fails on the *Clone repoA* guard, before Doxygen burns 90 minutes |
+| Doxygen produces warnings | build stays green (`WARN_AS_ERROR = NO`) — the warnings are the *input* of TaskC, not a failure |
+| Empty warnings log | parser writes a header-only CSV, build green (covered by a unit test) |
+| Wrong `REPOC_URL` | fails in *Clone repoC*; `post { failure }` still archives the warnings log and the Doxyfile |
 
 ---
 
@@ -144,16 +151,24 @@ shows up as a concrete diff rather than a vague count.
 
 ### Manual / end-to-end checks
 
-- Ran the parser against the **full warnings log produced by PipelineC** (thousands of
-  lines over grpc), then opened the CSV in a spreadsheet and sorted by `File` to confirm
-  no row had a shifted column, an empty `File`, or a `Line` that was not a number.
-- Spot-checked the extremes: the first and last record, the longest message, and every
-  record whose message contained a comma or a quote.
-- `python doxygen_log_parser.py --help` and `--version` to confirm the CLI is
-  self-describing, and piping to stdout (`-o -`) to confirm the summary goes to stderr so
-  `... | column -t -s,` works.
-- Empty and non-existent input files, and a file with CRLF line endings (the `rstrip`
-  handles it), since the executor node may be Linux or Windows.
+- Ran the CLI by hand on the fixture and confirmed the output byte for byte:
+
+  ```console
+  $ python doxygen_log_parser.py tests/fixtures/sample_warnings.log
+  parsed 13 lines: 6 records (6 written), 2 continuation lines, 5 ignored
+  Line,File,Message
+  42,/workspace/repoA/src/core/lib/surface/call.h,"Member grpc_call_arena_alloc(grpc_call *, size_t) (function) has @param documentation sections but no @brief"
+  ...
+  ```
+
+  The summary goes to **stderr** and only the CSV to stdout, so `-o -` can be piped
+  (`... | column -t -s,`) without the summary corrupting the data.
+- Against the **full warnings log produced by PipelineC** (thousands of lines over
+  `grpc/src`): sort the CSV by `File` and check that no row has a shifted column, an
+  empty `File` or a non-numeric `Line`, and spot-check the extremes — first and last
+  record, the longest message, and records whose message contains a comma or a quote.
+- Empty input, non-existent input, and CRLF line endings (handled by `rstrip("\r\n")`),
+  since the executor node may be Linux or Windows.
 
 ### Static checks
 
