@@ -1,0 +1,274 @@
+// PipelineC — TaskC
+//
+// PipelineB, extended with:
+//   7. doxygen also produces a warnings file (WARN_LOGFILE)
+//   8. clone repoC and install its dependencies
+//   9. run the repoC python parser with the warnings file as parameter
+//  10. archive the warnings log and the generated CSV
+//
+// Declarative pipeline, no shared libraries, no freestyle.
+// Required Jenkins plugins: see README.md in the repository root.
+
+pipeline {
+
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 90, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        string(
+            name: 'REPOA_URL',
+            defaultValue: 'https://github.com/Myat-m/repoA.git',
+            description: 'Git URL of repoA (the fork of grpc/grpc)')
+        string(
+            name: 'REPOA_BRANCH',
+            defaultValue: 'master',
+            description: 'Branch of repoA to document')
+        string(
+            name: 'REPOC_URL',
+            defaultValue: 'https://github.com/Myat-m/repoC.git',
+            description: 'Git URL of repoC (the python doxygen log parser)')
+        string(
+            name: 'REPOC_BRANCH',
+            defaultValue: 'main',
+            description: 'Branch of repoC to use')
+        string(
+            name: 'DOXYGEN_INPUT',
+            defaultValue: 'src',
+            description: 'Folder inside repoA used as Doxygen INPUT')
+        booleanParam(
+            name: 'CLEAN_WORKSPACE',
+            defaultValue: true,
+            description: 'Wipe the workspace before building')
+    }
+
+    environment {
+        REPOA_DIR    = 'repoA'
+        REPOC_DIR    = 'repoC'
+        DOXYFILE     = 'Doxyfile'
+        DOC_DIR      = 'doxygen-output'          // Doxygen OUTPUT_DIRECTORY
+        ARTIFACT     = 'doc.tar.gz'
+        WARN_LOG     = 'doxygen_warnings.log'    // Doxygen WARN_LOGFILE
+        WARN_CSV     = 'doxygen_warnings.csv'    // repoC parser output
+        VENV_DIR     = '.venv'
+    }
+
+    stages {
+
+        stage('Prepare workspace') {
+            steps {
+                script {
+                    if (params.CLEAN_WORKSPACE) {
+                        cleanWs()
+                    }
+                }
+                sh '''
+                    set -eu
+                    echo "--- executor node tooling ---"
+                    git --version
+                    doxygen --version
+                    python3 --version
+                '''
+            }
+        }
+
+        // 1. Clone repoA -----------------------------------------------------
+        stage('Clone repoA') {
+            steps {
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${params.REPOA_BRANCH}"]],
+                    extensions: [
+                        [$class: 'RelativeTargetDirectory', relativeTargetDir: env.REPOA_DIR],
+                        [$class: 'CloneOption', shallow: true, depth: 1, noTags: true, timeout: 30],
+                        [$class: 'SubmoduleOption', disableSubmodules: true],
+                    ],
+                    userRemoteConfigs: [[url: params.REPOA_URL]],
+                ])
+                sh '''
+                    set -eu
+                    test -d "${REPOA_DIR}/${DOXYGEN_INPUT}" \
+                        || { echo "ERROR: ${REPOA_DIR}/${DOXYGEN_INPUT} not found"; exit 1; }
+                    echo "repoA checked out at $(git -C "${REPOA_DIR}" rev-parse --short HEAD)"
+                '''
+            }
+        }
+
+        // 2. Generate the Doxygen config file --------------------------------
+        stage('Generate Doxygen config') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -f "${DOXYFILE}"
+                    doxygen -g "${DOXYFILE}"
+                    echo "generated ${DOXYFILE} ($(wc -l < "${DOXYFILE}") lines)"
+                '''
+            }
+        }
+
+        // 3. Adjust the config file (+ warnings, the PipelineC extension) -----
+        stage('Adjust Doxygen config') {
+            steps {
+                sh '''
+                    set -eu
+
+                    set_tag() {
+                        tag="$1"; value="$2"
+                        if grep -Eq "^[[:space:]]*${tag}[[:space:]]*=" "${DOXYFILE}"; then
+                            sed -i -E "s|^[[:space:]]*${tag}[[:space:]]*=.*|${tag} = ${value}|" "${DOXYFILE}"
+                        else
+                            printf '%s = %s\\n' "${tag}" "${value}" >> "${DOXYFILE}"
+                        fi
+                    }
+
+                    # --- project ---
+                    set_tag PROJECT_NAME      '"repoA"'
+                    set_tag OUTPUT_DIRECTORY  "${DOC_DIR}"
+
+                    # --- INPUT: the "src" folder of repoA ---
+                    # https://www.doxygen.nl/manual/config.html#cfg_input
+                    set_tag INPUT             "${REPOA_DIR}/${DOXYGEN_INPUT}"
+                    set_tag RECURSIVE         YES
+
+                    # --- HTML only ---
+                    # https://www.doxygen.nl/manual/config.html#config_html
+                    set_tag GENERATE_HTML     YES
+                    set_tag GENERATE_LATEX    NO
+                    set_tag GENERATE_XML      NO
+                    set_tag GENERATE_RTF      NO
+                    set_tag GENERATE_MAN      NO
+                    set_tag GENERATE_DOCBOOK  NO
+                    set_tag GENERATE_AUTOGEN_DEF NO
+                    set_tag GENERATE_PERLMOD  NO
+
+                    # --- messages: produce a warnings file (PipelineC) ---
+                    # https://www.doxygen.nl/manual/config.html#config_messages
+                    set_tag QUIET                 YES
+                    set_tag WARNINGS              YES
+                    set_tag WARN_IF_UNDOCUMENTED  YES
+                    set_tag WARN_IF_DOC_ERROR     YES
+                    set_tag WARN_IF_INCOMPLETE_DOC YES
+                    set_tag WARN_NO_PARAMDOC      YES
+                    set_tag WARN_AS_ERROR         NO
+                    set_tag WARN_FORMAT           '"$file:$line: $text"'
+                    set_tag WARN_LOGFILE          "${WARN_LOG}"
+
+                    set_tag HAVE_DOT          NO
+
+                    echo "--- effective configuration ---"
+                    grep -E '^(PROJECT_NAME|OUTPUT_DIRECTORY|INPUT|RECURSIVE|GENERATE_[A-Z_]+|QUIET|WARN[A-Z_]*) ' "${DOXYFILE}"
+                '''
+            }
+        }
+
+        // 4. Run doxygen ------------------------------------------------------
+        stage('Run Doxygen') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -rf "${DOC_DIR}"
+                    rm -f "${WARN_LOG}"
+                    doxygen "${DOXYFILE}"
+                    test -f "${DOC_DIR}/html/index.html" \
+                        || { echo "ERROR: no HTML output produced"; exit 1; }
+                    # WARN_AS_ERROR is NO, so warnings do not fail the build; they are
+                    # the input of the next stages. An empty log is still valid.
+                    touch "${WARN_LOG}"
+                    echo "generated $(find "${DOC_DIR}/html" -type f | wc -l) html files"
+                    echo "warnings log: $(wc -l < "${WARN_LOG}") lines"
+                '''
+            }
+        }
+
+        // 5. Pack -------------------------------------------------------------
+        stage('Pack documentation') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -f "${ARTIFACT}"
+                    tar -czf "${ARTIFACT}" -C "${DOC_DIR}" .
+                    ls -lh "${ARTIFACT}"
+                '''
+            }
+        }
+
+        // 6. Clone repoC ------------------------------------------------------
+        stage('Clone repoC') {
+            steps {
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${params.REPOC_BRANCH}"]],
+                    extensions: [
+                        [$class: 'RelativeTargetDirectory', relativeTargetDir: env.REPOC_DIR],
+                        [$class: 'CloneOption', shallow: true, depth: 1, noTags: true],
+                    ],
+                    userRemoteConfigs: [[url: params.REPOC_URL]],
+                ])
+                sh '''
+                    set -eu
+                    test -f "${REPOC_DIR}/doxygen_log_parser.py" \
+                        || { echo "ERROR: parser not found in repoC"; exit 1; }
+                '''
+            }
+        }
+
+        // 7. Install repoC dependencies --------------------------------------
+        stage('Install repoC dependencies') {
+            steps {
+                sh '''
+                    set -eu
+                    # A virtualenv keeps the executor node's interpreter untouched and
+                    # avoids PEP 668 "externally-managed-environment" errors.
+                    python3 -m venv "${VENV_DIR}"
+                    "${VENV_DIR}/bin/python" -m pip install --upgrade pip --quiet
+
+                    if [ -f "${REPOC_DIR}/requirements.txt" ]; then
+                        "${VENV_DIR}/bin/python" -m pip install -r "${REPOC_DIR}/requirements.txt" --quiet
+                        echo "--- installed ---"
+                        "${VENV_DIR}/bin/python" -m pip list --format=columns
+                    else
+                        echo "no requirements.txt in repoC, nothing to install"
+                    fi
+                '''
+            }
+        }
+
+        // 8. Run the repoC parser on the warnings file ------------------------
+        stage('Parse Doxygen warnings') {
+            steps {
+                sh '''
+                    set -eu
+                    "${VENV_DIR}/bin/python" "${REPOC_DIR}/doxygen_log_parser.py" \
+                        "${WARN_LOG}" \
+                        --output "${WARN_CSV}"
+
+                    echo "--- ${WARN_CSV} (first 10 rows) ---"
+                    head -n 11 "${WARN_CSV}"
+                    echo "total records: $(( $(wc -l < "${WARN_CSV}") - 1 ))"
+                '''
+            }
+        }
+    }
+
+    post {
+        // 9. Archive ----------------------------------------------------------
+        success {
+            archiveArtifacts artifacts: "${env.ARTIFACT}, ${env.DOXYFILE}, ${env.WARN_LOG}, ${env.WARN_CSV}",
+                             fingerprint: true,
+                             onlyIfSuccessful: true
+        }
+        failure {
+            // Keep whatever diagnostics exist so a failed run can be investigated.
+            archiveArtifacts artifacts: "${env.WARN_LOG}, ${env.DOXYFILE}",
+                             allowEmptyArchive: true
+        }
+        cleanup {
+            sh 'rm -rf "${DOC_DIR}" "${REPOA_DIR}" "${VENV_DIR}" || true'
+        }
+    }
+}
