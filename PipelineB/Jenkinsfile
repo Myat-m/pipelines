@@ -1,0 +1,193 @@
+// PipelineB — TaskB
+//
+//   1. clone repoA (fork of grpc/grpc)
+//   2. generate a Doxygen config file on the node ("doxygen -g")
+//   3. adjust it: INPUT = src, HTML output only
+//   4. run doxygen with that config
+//   5. pack the generated output as doc.tar.gz
+//   6. archive it
+//
+// Declarative pipeline, no shared libraries, no freestyle.
+// Required Jenkins plugins: see README.md in the repository root.
+
+pipeline {
+
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 90, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        string(
+            name: 'REPOA_URL',
+            defaultValue: 'https://github.com/Myat-m/repoA.git',
+            description: 'Git URL of repoA (the fork of grpc/grpc)')
+        string(
+            name: 'REPOA_BRANCH',
+            defaultValue: 'master',
+            description: 'Branch of repoA to document')
+        string(
+            name: 'DOXYGEN_INPUT',
+            defaultValue: 'src',
+            description: 'Folder inside repoA used as Doxygen INPUT')
+        booleanParam(
+            name: 'CLEAN_WORKSPACE',
+            defaultValue: true,
+            description: 'Wipe the workspace before building')
+    }
+
+    environment {
+        REPOA_DIR = 'repoA'
+        DOXYFILE  = 'Doxyfile'
+        DOC_DIR   = 'doxygen-output'      // Doxygen OUTPUT_DIRECTORY
+        ARTIFACT  = 'doc.tar.gz'
+    }
+
+    stages {
+
+        stage('Prepare workspace') {
+            steps {
+                script {
+                    if (params.CLEAN_WORKSPACE) {
+                        cleanWs()
+                    }
+                }
+                sh '''
+                    set -eu
+                    echo "--- executor node tooling ---"
+                    git --version
+                    doxygen --version
+                    python3 --version
+                '''
+            }
+        }
+
+        // 1. Clone repoA -----------------------------------------------------
+        stage('Clone repoA') {
+            steps {
+                // Shallow clone: only the working tree is needed to generate docs,
+                // and repoA (grpc) has a very large history.
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: "*/${params.REPOA_BRANCH}"]],
+                    extensions: [
+                        [$class: 'RelativeTargetDirectory', relativeTargetDir: env.REPOA_DIR],
+                        [$class: 'CloneOption', shallow: true, depth: 1, noTags: true, timeout: 30],
+                        [$class: 'SubmoduleOption', disableSubmodules: true],
+                    ],
+                    userRemoteConfigs: [[url: params.REPOA_URL]],
+                ])
+                sh '''
+                    set -eu
+                    test -d "${REPOA_DIR}/${DOXYGEN_INPUT}" \
+                        || { echo "ERROR: ${REPOA_DIR}/${DOXYGEN_INPUT} not found"; exit 1; }
+                    echo "repoA checked out at $(git -C "${REPOA_DIR}" rev-parse --short HEAD)"
+                '''
+            }
+        }
+
+        // 2. Generate the Doxygen config file --------------------------------
+        stage('Generate Doxygen config') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -f "${DOXYFILE}"
+                    doxygen -g "${DOXYFILE}"
+                    echo "generated ${DOXYFILE} ($(wc -l < "${DOXYFILE}") lines)"
+                '''
+            }
+        }
+
+        // 3. Adjust the config file ------------------------------------------
+        stage('Adjust Doxygen config') {
+            steps {
+                sh '''
+                    set -eu
+
+                    # Rewrite "TAG = ..." in place, appending the tag if Doxygen's
+                    # template ever drops it. Keeps the generated file authoritative
+                    # instead of hand-writing a Doxyfile.
+                    set_tag() {
+                        tag="$1"; value="$2"
+                        if grep -Eq "^[[:space:]]*${tag}[[:space:]]*=" "${DOXYFILE}"; then
+                            sed -i -E "s|^[[:space:]]*${tag}[[:space:]]*=.*|${tag} = ${value}|" "${DOXYFILE}"
+                        else
+                            printf '%s = %s\\n' "${tag}" "${value}" >> "${DOXYFILE}"
+                        fi
+                    }
+
+                    # --- project ---
+                    set_tag PROJECT_NAME      '"repoA"'
+                    set_tag OUTPUT_DIRECTORY  "${DOC_DIR}"
+
+                    # --- INPUT: the "src" folder of repoA ---
+                    # https://www.doxygen.nl/manual/config.html#cfg_input
+                    set_tag INPUT             "${REPOA_DIR}/${DOXYGEN_INPUT}"
+                    set_tag RECURSIVE         YES
+
+                    # --- HTML only ---
+                    # https://www.doxygen.nl/manual/config.html#config_html
+                    set_tag GENERATE_HTML     YES
+                    set_tag GENERATE_LATEX    NO
+                    set_tag GENERATE_XML      NO
+                    set_tag GENERATE_RTF      NO
+                    set_tag GENERATE_MAN      NO
+                    set_tag GENERATE_DOCBOOK  NO
+                    set_tag GENERATE_AUTOGEN_DEF NO
+                    set_tag GENERATE_PERLMOD  NO
+
+                    # --- keep the build reasonable on a CI node ---
+                    set_tag QUIET             YES
+                    set_tag HAVE_DOT          NO
+
+                    echo "--- effective configuration ---"
+                    grep -E '^(PROJECT_NAME|OUTPUT_DIRECTORY|INPUT|RECURSIVE|GENERATE_[A-Z_]+|QUIET) ' "${DOXYFILE}"
+                '''
+            }
+        }
+
+        // 4. Run doxygen ------------------------------------------------------
+        stage('Run Doxygen') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -rf "${DOC_DIR}"
+                    doxygen "${DOXYFILE}"
+                    test -f "${DOC_DIR}/html/index.html" \
+                        || { echo "ERROR: no HTML output produced"; exit 1; }
+                    echo "generated $(find "${DOC_DIR}/html" -type f | wc -l) files"
+                '''
+            }
+        }
+
+        // 5. Pack -------------------------------------------------------------
+        stage('Pack documentation') {
+            steps {
+                sh '''
+                    set -eu
+                    rm -f "${ARTIFACT}"
+                    # -C so the tarball contains html/... and not the workspace path.
+                    tar -czf "${ARTIFACT}" -C "${DOC_DIR}" .
+                    ls -lh "${ARTIFACT}"
+                '''
+            }
+        }
+    }
+
+    post {
+        // 6. Archive ----------------------------------------------------------
+        success {
+            archiveArtifacts artifacts: "${env.ARTIFACT}, ${env.DOXYFILE}",
+                             fingerprint: true,
+                             onlyIfSuccessful: true
+        }
+        cleanup {
+            // The doc tree and the shallow grpc clone are large; the artifact is kept.
+            sh 'rm -rf "${DOC_DIR}" "${REPOA_DIR}" || true'
+        }
+    }
+}
