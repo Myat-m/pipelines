@@ -63,9 +63,9 @@ POSIX shell). The Docker image below provides exactly this environment.
 
 ## Jenkins in Docker
 
-[`docker/Dockerfile`](docker/Dockerfile) builds a Jenkins LTS controller with Doxygen,
-Graphviz, Python 3 (+ pip/venv), git and git-lfs already installed, and the plugins above
-baked in.
+[`docker/Dockerfile`](docker/Dockerfile) builds a Jenkins LTS controller (2.568.2) with
+Doxygen 1.9.8, Graphviz, Python 3 (+ pip/venv), git and git-lfs already installed, and the
+plugins above baked in.
 
 ```bash
 # build + run
@@ -84,9 +84,36 @@ Then open <http://localhost:8080>. The setup wizard is disabled
 remove that flag in `JAVA_OPTS` if you want the wizard and the initial admin password
 (`docker exec als-jenkins cat /var/jenkins_home/secrets/initialAdminPassword`).
 
-> The compose file also clears `hudson.model.DirectoryBrowserSupport.CSP` so archived
-> Doxygen HTML renders inside Jenkins. That relaxes the content-security-policy for
-> archived files — fine for a local homework instance, not for a shared server.
+Verify the executor tooling once the container is up:
+
+```bash
+docker exec als-jenkins sh -c 'doxygen --version; python3 --version; git --version'
+```
+
+> **Security note** — with the setup wizard disabled and no security realm configured,
+> this Jenkins has *no authentication*: anyone who can reach port 8080 has full
+> permissions. The compose file additionally clears
+> `hudson.model.DirectoryBrowserSupport.CSP` so archived Doxygen HTML renders in the UI.
+> Both are fine for a throwaway instance bound to localhost, and both are unacceptable on
+> anything reachable by others.
+
+### Behind a TLS-inspecting corporate proxy
+
+If your network terminates HTTPS with its own CA, the build fails at the plugin step with
+`PKIX path building failed`, and later the pipelines cannot clone repoA over HTTPS. Export
+the proxy's root CA and drop it into `docker/certs/` as a `.crt` (PEM) file before
+building:
+
+```bash
+openssl s_client -showcerts -connect updates.jenkins.io:443 \
+        -servername updates.jenkins.io </dev/null 2>/dev/null \
+  | awk '/BEGIN CERT/,/END CERT/' > docker/certs/corporate-ca.crt
+```
+
+The Dockerfile installs anything in that directory into **both** the Debian trust store
+(for git/curl/pip) and the JVM keystore (for Jenkins itself). The directory is committed
+empty and `*.crt` is gitignored, so clean networks are unaffected and no corporate
+certificate ends up in a public repo.
 
 ### Creating the jobs
 
