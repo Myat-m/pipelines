@@ -225,33 +225,108 @@ when you deliberately want a clean Jenkins (see [10.2](#102-a-plugin-is-not-load
 
 ## 5. Create the PipelineB job
 
-**New Item** → name `PipelineB` → **Pipeline** → **OK**. Scroll to the *Pipeline* section
-at the bottom and choose one of the two definitions:
+There are two ways to give Jenkins a pipeline definition. **Pipeline script from SCM** is
+the one the homework expects — the Jenkinsfile lives in the repository and Jenkins fetches
+it on every build, so the pipeline is version-controlled and reviewable. *Pipeline script*
+(inline) stores the script inside Jenkins, where nobody else can see it.
 
-### Option A — Pipeline script from SCM (what the homework expects)
+### 5.1 Create the job
+
+**New Item** → name `PipelineB` → select **Pipeline** → **OK**.
+
+You land on the configuration page. Scroll to the very bottom — the **Pipeline** section.
+
+### 5.2 Set up "Pipeline script from SCM" — field by field
+
+Change the **Definition** dropdown from `Pipeline script` to **`Pipeline script from
+SCM`** *first*. The large script textarea is replaced by a set of SCM fields; everything
+below only appears after this change.
+
+| # | Field | Value | Notes |
+| --- | --- | --- | --- |
+| 1 | **Definition** | `Pipeline script from SCM` | change this first |
+| 2 | **SCM** | `Git` | reveals the git fields |
+| 3 | **Repository URL** | `https://github.com/Myat-m/pipelines.git` | the `.git` suffix is optional |
+| 4 | **Credentials** | `- none -` | public repo needs none; see 5.5 for private |
+| 5 | **Branch Specifier** | `*/TaskB` | **not** `main` — the Jenkinsfile lives on `TaskB` |
+| 6 | **Script Path** | `PipelineB/Jenkinsfile` | relative to the repo root, case sensitive |
+| 7 | **Lightweight checkout** | ✔ leave ticked | fetches just the Jenkinsfile, not the whole repo |
+
+Click **Save**.
+
+Two fields are worth understanding rather than copying:
+
+- **Branch Specifier** — `*/TaskB` means "branch `TaskB` on any remote". Plain `TaskB`
+  also works. This is the single most common mistake: leaving it at the default `*/master`
+  or `*/main`, where `PipelineB/Jenkinsfile` does not exist.
+- **Script Path** — a path *inside the repository*, not on the executor. For this repo it
+  is `PipelineB/Jenkinsfile` on `TaskB`, and `PipelineC/Jenkinsfile` on `TaskC`. The
+  default is `Jenkinsfile` at the repo root, which is not where ours are.
+
+### 5.3 For PipelineC
+
+Identical, with two values changed:
+
+| Field | PipelineB | PipelineC |
+| --- | --- | --- |
+| Branch Specifier | `*/TaskB` | `*/TaskC` |
+| Script Path | `PipelineB/Jenkinsfile` | `PipelineC/Jenkinsfile` |
+
+### 5.4 Converting an existing inline job to SCM
+
+If you already pasted the script in (handy before step 3's push), you do not need to
+recreate the job:
+
+**PipelineB** → **Configure** → scroll to *Pipeline* → change **Definition** to
+`Pipeline script from SCM` → fill in the table in 5.2 → **Save**.
+
+The pasted script is discarded when you switch, so make sure the repository copy is the
+one you want first.
+
+### 5.5 If the repository is private
+
+Add credentials once, then select them in field 4:
+
+**Manage Jenkins** → **Credentials** → **System** → **Global credentials** → **Add
+Credentials**
 
 | Field | Value |
 | --- | --- |
-| Definition | `Pipeline script from SCM` |
-| SCM | `Git` |
-| Repository URL | `https://github.com/Myat-m/pipelines.git` |
-| Branch Specifier | `*/TaskB` |
-| Script Path | `PipelineB/Jenkinsfile` |
+| Kind | `Username with password` |
+| Username | your GitHub username |
+| Password | a **personal access token**, not your account password |
+| ID | e.g. `github-pat` |
 
-Requires step 3 (the push) to be done first. This is the form to hand in: the pipeline
-definition lives in the repository, and nothing is stored only in Jenkins.
+GitHub removed password authentication for git over HTTPS — a plain password fails with
+`Authentication failed`. Generate a token at **GitHub → Settings → Developer settings →
+Personal access tokens** with `repo` scope. (Making the repositories public, as the
+homework asks, avoids all of this.)
 
-### Option B — inline script (handy before pushing)
+### 5.6 Confirm it actually came from SCM
 
-Set *Definition* to `Pipeline script` and paste the contents of
-`PipelineB/Jenkinsfile`. Good for a first smoke test, but remember to switch to Option A
-before submitting, and keep the two copies identical.
+Build the job, then look at the **first line of the console output**:
 
-**Save.**
+```
+Obtained PipelineB/Jenkinsfile from git https://github.com/Myat-m/pipelines.git
+Checking out Revision c58c06b8... (refs/remotes/origin/TaskB)
+```
+
+That line is the proof the definition was fetched from the repository. If it is missing,
+the job is still running an inline script.
 
 > **The first build always runs with default parameters.** Jenkins only learns a job's
 > parameters *by running the Jenkinsfile once*, so on the first run the "Build with
 > Parameters" form does not exist yet. Build once, then the parameters appear.
+
+### 5.7 SCM troubleshooting
+
+| Error in the console | Cause | Fix |
+| --- | --- | --- |
+| `Unable to find Jenkinsfile ... PipelineB/Jenkinsfile` | wrong Script Path, or right path on the wrong branch | check field 5 and 6 together |
+| `Couldn't find any revision to build. Verify the repository and branch configuration` | Branch Specifier names a branch that is not on the remote | `git ls-remote --heads origin` to list what is actually there |
+| `Authentication failed` / `could not read Username` | private repo, no credentials | see 5.5 |
+| `remote: Repository not found` | typo in the URL, or the repo is private and credentials are missing | — |
+| Changes to the Jenkinsfile have no effect | you edited locally but did not push | `git push`; Jenkins reads the remote, not your disk |
 
 ---
 
@@ -326,7 +401,8 @@ Proving the pipeline fails *correctly* is part of testing it:
 
 ## 7. Create and verify PipelineC
 
-Same as step 5, with:
+**New Item** → name `PipelineC` → **Pipeline** → **OK**, then the same SCM setup as
+[5.2](#52-set-up-pipeline-script-from-scm--field-by-field) with two values changed:
 
 | Field | Value |
 | --- | --- |
