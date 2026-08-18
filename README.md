@@ -132,3 +132,9 @@ once so Jenkins picks the parameters up from the Jenkinsfile.
 ## Answers (TaskD)
 
 See the [`TaskD`](../../tree/TaskD) branch.
+
+## Step-by-step guide
+
+[`GUIDE.md`](GUIDE.md) walks through the whole homework end to end: repositories,
+pushing to GitHub, running Jenkins in Docker, creating and testing both pipelines,
+troubleshooting, and a submission checklist.
