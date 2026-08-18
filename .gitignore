@@ -5,3 +5,8 @@ Doxyfile
 doxygen-output/
 doxygen_warnings.log
 doxygen_warnings.csv
+
+# Corporate TLS-interception CA certificates are machine/network specific and
+# should not be published. The empty docker/certs/ directory stays in git.
+docker/certs/*.crt
+docker/certs/*.pem
