@@ -7,7 +7,10 @@
 #   docker build -t als-jenkins:latest docker/
 #   docker run -d -p 8080:8080 -p 50000:50000 -v jenkins_home:/var/jenkins_home als-jenkins:latest
 
-FROM jenkins/jenkins:2.492.1-lts-jdk21
+# Pinned to a specific LTS for reproducible builds. When bumping, keep it recent
+# enough for the plugins in plugins.txt -- jenkins-plugin-cli resolves the latest
+# plugin releases, and those declare a minimum Jenkins version.
+FROM jenkins/jenkins:2.568.2-lts-jdk21
 
 LABEL org.opencontainers.image.title="ALS DevOps homework Jenkins" \
       org.opencontainers.image.description="Jenkins LTS with Doxygen and Python 3 for PipelineB/PipelineC" \
@@ -35,6 +38,26 @@ RUN apt-get update \
 
 # The pipelines call "python3"; expose "python" as well for convenience.
 RUN ln -sf /usr/bin/python3 /usr/local/bin/python
+
+# --- corporate TLS-interception CA (optional) -------------------------------
+# On a network with an HTTPS-inspecting proxy, the container is handed
+# certificates signed by the proxy's own CA, which nothing in the image trusts.
+# That breaks jenkins-plugin-cli ("PKIX path building failed") and, later, the
+# pipelines' git clone of repoA/repoC over HTTPS.
+#
+# Drop the proxy's root CA as a PEM file into docker/certs/*.crt to fix both:
+# Debian's trust store covers git/curl/python, the JVM keystore covers Jenkins.
+# The directory is committed empty, so builds on a clean network are unaffected.
+COPY certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates \
+    && for crt in /usr/local/share/ca-certificates/*.crt; do \
+           [ -e "${crt}" ] || continue; \
+           keytool -importcert -noprompt -trustcacerts \
+               -alias "corp-$(basename "${crt}" .crt)" \
+               -file "${crt}" \
+               -keystore "${JAVA_HOME}/lib/security/cacerts" \
+               -storepass changeit; \
+       done
 
 # --- Jenkins plugins -------------------------------------------------------
 # Baked into the image so a fresh container can run the pipelines immediately.
