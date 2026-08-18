@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.tar.gz
+Doxyfile
+doxygen-output/
+doxygen_warnings.log
+doxygen_warnings.csv

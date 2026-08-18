@@ -1,0 +1,24 @@
+# Jenkins plugins required by PipelineB and PipelineC.
+# Versions are resolved by jenkins-plugin-cli against the running Jenkins version.
+
+# Declarative pipeline (pipeline{}, stages, post, options, parameters)
+workflow-aggregator
+
+# checkout([$class: 'GitSCM', ...]) in both pipelines
+git
+
+# options { timestamps() }
+timestamper
+
+# cleanWs() in the "Prepare workspace" stage and post { cleanup }
+ws-cleanup
+
+# Stage-by-stage view of the runs (used for the screenshots in TaskD)
+pipeline-stage-view
+
+# Credentials for private repoA / repoC clones (withCredentials, SSH keys)
+credentials-binding
+ssh-credentials
+
+# Quality of life: nicer UI, job configuration history
+configuration-as-code
